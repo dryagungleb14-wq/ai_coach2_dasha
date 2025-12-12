@@ -10,6 +10,8 @@ genai.configure(api_key=GEMINI_API_KEY)
 
 logger = logging.getLogger(__name__)
 
+EVALUATION_TIMEOUT = 300
+
 def normalize_scores(scores_data: dict) -> dict:
     valid_scores = {0, 5, 10}
     
@@ -44,7 +46,8 @@ def evaluate_transcription(transcription: str) -> dict:
                 top_k=1,
                 max_output_tokens=8192,
                 response_mime_type="application/json"
-            )
+            ),
+            request_options={"timeout": EVALUATION_TIMEOUT}
         )
         
         if not response:
@@ -77,16 +80,32 @@ def evaluate_transcription(transcription: str) -> dict:
         logger.info(f"Итоговые баллы: {json.dumps({k: v.get('score', v.get('violation', 'N/A')) for k, v in scores_data.items()}, ensure_ascii=False)}")
         
     except Exception as e:
-        logger.error(f"Ошибка при оценке: {e}")
+        error_msg = str(e)
+        error_type = type(e).__name__
+        
+        if "ResourceExhausted" in error_type or "429" in error_msg or "quota" in error_msg.lower():
+            user_message = "Превышена квота Gemini API при оценке. Попробуйте позже или проверьте тарифный план."
+            logger.error(f"Ошибка квоты Gemini API при оценке: {e}")
+        elif "timeout" in error_msg.lower() or "Timeout" in error_type:
+            user_message = "Таймаут при оценке транскрипции. Транскрипция слишком длинная или сервис перегружен. Попробуйте позже."
+            logger.error(f"Таймаут оценки: {e}")
+        elif "JSON" in error_msg or "json" in error_msg.lower():
+            user_message = "Ошибка парсинга ответа модели. Попробуйте выполнить повторную проверку."
+            logger.error(f"Ошибка парсинга JSON при оценке: {e}")
+        else:
+            user_message = f"Ошибка оценки: {error_msg[:200]}"
+            logger.error(f"Ошибка при оценке: {e}")
+        
         import traceback
         logger.error(traceback.format_exc())
-        raise
+        raise Exception(user_message) from e
     
     violations = scores_data.get("9", {}).get("violation", False)
     
     total_score = 0
     if not violations:
-        for key in ["1.1", "1.2", "2.1", "2.2", "3.1", "3.2", "4.1", "4.2", "5.1", "5.2", "6", "7", "8"]:
+        # Пункт 7 проверяется вручную, не учитывается в автоматическом подсчёте
+        for key in ["1.1", "1.2", "2.1", "2.2", "3.1", "3.2", "4.1", "4.2", "5.1", "5.2", "6", "8"]:
             score = scores_data.get(key, {}).get("score", 0)
             total_score += score
     else:
